@@ -48,6 +48,13 @@ local Input = Device.input
 
 -- Used only when the TRMNL plugin has no base URL saved.
 local DEFAULT_SITE = "https://thirstyrhino.github.io/kindle-hub"
+
+local PRIVATE_REPO = "Satvik2101/kindle-hub-private"
+local CALENDAR_TOKEN_KEY = "kindlehub_private_calendar_token"
+local CALENDAR_FILES = {
+    weekly = { file = "calendar.png", title = "Weekly Calendar" },
+    daily = { file = "calendar-day.png", title = "Daily Calendar" },
+}
 local USER_AGENT = "kindlehub-koreader/1.3"
 local START_KEY = "kindlehub_start_with"          -- "always" | "launcher" | "never"
 local FLAG_NAME = "kindlehub.launch"               -- written by the KUAL button, in the settings dir
@@ -180,26 +187,35 @@ function KindleHub:getSite()
 end
 
 -- One HTTP(S) GET into a sink. Kindles have an old certificate store, hence verify = "none" (as TRMNL does).
-function KindleHub:get(url, sink, file_timeouts)
+function KindleHub:get(url, sink, file_timeouts, extra_headers)
     local http = require("socket.http")
     local https = require("ssl.https")
     local socketutil = require("socketutil")
     local httpx = url:match("^https://") and https or http
+
     if file_timeouts then
         socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
     else
         socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
     end
+
+    local headers = { ["User-Agent"] = USER_AGENT }
+    for key, value in pairs(extra_headers or {}) do
+        headers[key] = value
+    end
+
     local ok, code = httpx.request{
         url = url,
         method = "GET",
-        headers = { ["User-Agent"] = USER_AGENT },
+        headers = headers,
         sink = sink,
         protocol = "any",
         options = { "all", "no_sslv2", "no_sslv3" },
         verify = "none",
     }
+
     socketutil:reset_timeout()
+
     if ok ~= 1 then
         return false, "can't reach the site (" .. tostring(code) .. ")"
     end
@@ -258,6 +274,142 @@ local function indexOf(data, name)
     return nil
 end
 
+
+function KindleHub:calendarCachePath(filename)
+    return cacheDir() .. "/kindlehub-" .. filename
+end
+
+function KindleHub:importCalendarToken()
+    local token_path = "/mnt/us/kindlehub-private-calendar-token.txt"
+    local file = io.open(token_path, "rb")
+    if not file then
+        return self:showError(_("token file not found: ") .. token_path)
+    end
+
+    local token = file:read("*a")
+    file:close()
+    token = token and token:match("^%s*(.-)%s*$")
+
+    if not token or token == "" then
+        return self:showError(_("token file is empty"))
+    end
+
+    G_reader_settings:saveSetting(CALENDAR_TOKEN_KEY, token)
+    G_reader_settings:flush()
+
+    local removed, err = os.remove(token_path)
+    if not removed then
+        logger.warn("Kindle Hub: could not remove imported token file:", err)
+    end
+
+    UIManager:show(InfoMessage:new{
+        text = _("Private calendar token imported."),
+        timeout = 3,
+    })
+end
+
+function KindleHub:downloadPrivateCalendar(only_if_new)
+    local token = G_reader_settings:readSetting(CALENDAR_TOKEN_KEY)
+    if not token or token == "" then
+        if not only_if_new then
+            self:showError(_("set the private calendar GitHub token in the Kindle Hub menu"))
+        end
+        return false
+    end
+
+    local filename = self.calendar_file
+    local title = self.calendar_title
+    local path = self:calendarCachePath(filename)
+    local part = path .. ".part"
+
+    local file = io.open(part, "wb")
+    if not file then
+        if not only_if_new then
+            self:showError(_("can't write calendar cache"))
+        end
+        return false
+    end
+
+    local url = "https://api.github.com/repos/" .. PRIVATE_REPO
+        .. "/contents/" .. filename
+
+    local socketutil = require("socketutil")
+    local ok, err = self:get(
+        url,
+        socketutil.file_sink(file),
+        true,
+        {
+            ["Authorization"] = "Bearer " .. token,
+            ["Accept"] = "application/vnd.github.raw+json",
+            ["X-GitHub-Api-Version"] = "2022-11-28",
+        }
+    )
+    pcall(file.close, file)
+
+    if not ok then
+        os.remove(part)
+        if not only_if_new and not exists(path) then
+            self:showError(title .. ": " .. (err or "download failed"))
+        end
+        return false
+    end
+
+    if exists(path) then
+        local old = io.open(path, "rb")
+        local new = io.open(part, "rb")
+        local same = old and new and old:read("*a") == new:read("*a")
+        if old then old:close() end
+        if new then new:close() end
+
+        if same then
+            os.remove(part)
+            return true
+        end
+    end
+
+    os.remove(path)
+    if not os.rename(part, path) then
+        os.remove(part)
+        if not only_if_new then
+            self:showError(_("couldn't save calendar image"))
+        end
+        return false
+    end
+
+    self.screens = {
+        { name = "private-calendar", title = title, live = {} },
+    }
+    self:display(1, path)
+    return true
+end
+
+function KindleHub:showPrivateCalendar(which)
+    local calendar = CALENDAR_FILES[which]
+    if not calendar then return end
+
+    self.follow_on_air = false
+    self.rotate = false
+    self.calendar_file = calendar.file
+    self.calendar_title = _(calendar.title)
+
+    self.screens = {
+        { name = "private-calendar", title = self.calendar_title, live = {} },
+    }
+
+    local path = self:calendarCachePath(calendar.file)
+    local shown = nil
+
+    if exists(path) then
+        self:display(1, path)
+        shown = self.image_widget
+    end
+
+    NetworkMgr:runWhenConnected(function()
+        if shown and self.image_widget ~= shown then return end
+        self:downloadPrivateCalendar(false)
+    end)
+end
+
 -- Screen `name`, or the one on now when name is nil (or, with fallback, when name is gone).
 local function pickIndex(data, name, fallback)
     if name then
@@ -308,6 +460,8 @@ end
 -- Screen `name` (default: the one on now): the saved copy straight away (no waiting on
 -- Wi-Fi), then the fresh one once connected. With fallback, what's on now if `name` is gone.
 function KindleHub:showNow(name, fallback)
+    self.calendar_file = nil
+    self.calendar_title = nil
     self.follow_on_air = (name == nil)    -- keep following what's on now, until a swipe
     self.rotate = false
     local cached = self:cachedList()
@@ -405,18 +559,36 @@ end
 
 function KindleHub:refreshOpenScreen()
     if not (self.image_widget and self.screens and self.index) then return end
+
     local online = NetworkMgr:isConnected()
+
+    if self.calendar_file then
+        if online then
+            self:downloadPrivateCalendar(true)
+        else
+            self:scheduleRefresh(RETRY_OFFLINE)
+            return
+        end
+
+        if self.image_widget then
+            self:scheduleRefresh(REFRESH_EVERY)
+        end
+        return
+    end
+
     local current = self.screens[self.index].name
     if self.rotate then return self:nextTurn(online, current) end
     if not online then return self:scheduleRefresh(RETRY_OFFLINE) end
+
     local data = self:fetchList()
     if data and not data.offline and self.image_widget then
         local i = self.follow_on_air and pickIndex(data, nil) or indexOf(data, current)
         if i and data.screens[i].image_url ~= self.shown_url then
             self.screens = data.screens
-            self:showScreen(i, true)    -- a failed download changes nothing; tried again next time
+            self:showScreen(i, true)
         end
     end
+
     if self.image_widget then self:scheduleRefresh(REFRESH_EVERY) end
 end
 
@@ -472,6 +644,8 @@ end
 
 -- Menu → Pick a screen: fetch the list, then offer one button per screen.
 function KindleHub:pick()
+    self.calendar_file = nil
+    self.calendar_title = nil
     NetworkMgr:runWhenConnected(function()
         local info = InfoMessage:new{ text = _("Getting screens…") }
         UIManager:show(info)
@@ -631,6 +805,8 @@ function KindleHub:wrap(image, w, h)
         UIManager:close(widget)
         if self.image_widget == widget then
             self.image_widget = nil
+            self.calendar_file = nil
+            self.calendar_title = nil
             self:stopRefresh()
             self:stopClock()
         end
@@ -640,6 +816,7 @@ function KindleHub:wrap(image, w, h)
     -- Swipes are often a little diagonal ("northwest"), so match on the horizontal part.
     -- Up/down swipes do nothing; only a tap closes.
     widget.onKHSwipe = function(_, _, ges)
+        if self.calendar_file then return true end
         local dir = ges and ges.direction or ""
         if dir:find("west") then
             self.follow_on_air = false
@@ -651,6 +828,11 @@ function KindleHub:wrap(image, w, h)
         return true
     end
     widget.onKHKey = function(_, _, key)
+        if self.calendar_file and (
+            key:match({ Input.group.PgFwd }) or key:match({ Input.group.PgBack })
+        ) then
+            return true
+        end
         if key:match({ Input.group.PgFwd }) then
             self.follow_on_air = false
             self:showScreen(self.index + 1)
@@ -773,6 +955,19 @@ function KindleHub:addToMainMenu(menu_items)
         sorting_hint = "tools",
         sub_item_table = {
             { text = _("Open dashboard"), callback = function() self:openDashboard() end },
+            {
+                text = _("Weekly Calendar"),
+                callback = function() self:showPrivateCalendar("weekly") end,
+            },
+            {
+                text = _("Daily Calendar"),
+                callback = function() self:showPrivateCalendar("daily") end,
+            },
+            {
+                text = _("Import private calendar token from file"),
+                callback = function() self:importCalendarToken() end,
+                separator = true,
+            },
             { text = _("Pick a screen"), callback = function() self:pick() end, separator = true },
             {
                 text = _("Dashboard shows"),
