@@ -55,6 +55,24 @@ local CALENDAR_FILES = {
     weekly = { file = "calendar.png", title = "Weekly Calendar" },
     daily = { file = "calendar-day.png", title = "Daily Calendar" },
 }
+
+local function withCalendarScreens(screens)
+    local translate = _
+    local result = {}
+    for _, screen in ipairs(screens or {}) do
+        result[#result + 1] = screen
+    end
+    for _, key in ipairs({ "weekly", "daily" }) do
+        local calendar = CALENDAR_FILES[key]
+        result[#result + 1] = {
+            name = "private-calendar-" .. key,
+            title = translate(calendar.title),
+            live = {},
+            calendar = key,
+        }
+    end
+    return result
+end
 local USER_AGENT = "kindlehub-koreader/1.3"
 local START_KEY = "kindlehub_start_with"          -- "always" | "launcher" | "never"
 local FLAG_NAME = "kindlehub.launch"               -- written by the KUAL button, in the settings dir
@@ -163,10 +181,14 @@ function KindleHub:openDashboard()
     if choice == "on_air" then
         self:showNow(nil)
     elseif choice == "rotate" then
-        self:showNow(nil)
         self.rotate = true
+        self:showNow(nil)
+    elseif choice == "calendar-weekly" then
+        self:showPrivateCalendar("weekly")
+    elseif choice == "calendar-daily" then
+        self:showPrivateCalendar("daily")
     else
-        self:showNow(choice, true)      -- that screen; what's on now if the site dropped it
+        self:showNow(choice, true)
     end
 end
 
@@ -267,8 +289,8 @@ function KindleHub:showError(msg)
     UIManager:show(InfoMessage:new{ text = _("Kindle Hub: ") .. msg, timeout = 5 })
 end
 
-local function indexOf(data, name)
-    for i, s in ipairs(data.screens) do
+local function indexOf(screens, name)
+    for i, s in ipairs(screens or {}) do
         if s.name == name then return i end
     end
     return nil
@@ -308,7 +330,7 @@ function KindleHub:importCalendarToken()
     })
 end
 
-function KindleHub:downloadPrivateCalendar(only_if_new)
+function KindleHub:downloadPrivateCalendar(only_if_new, keep_rotation)
     local token = G_reader_settings:readSetting(CALENDAR_TOKEN_KEY)
     if not token or token == "" then
         if not only_if_new then
@@ -376,44 +398,56 @@ function KindleHub:downloadPrivateCalendar(only_if_new)
         return false
     end
 
-    self.screens = {
-        { name = "private-calendar", title = title, live = {} },
-    }
-    self:display(1, path)
+    if keep_rotation then
+        local i = indexOf(self.screens, "private-calendar-" .. self.calendar_key)
+        if i then self:display(i, path) end
+    else
+        self.screens = {
+            { name = "private-calendar", title = title, live = {} },
+        }
+        self:display(1, path)
+    end
     return true
 end
 
-function KindleHub:showPrivateCalendar(which)
+function KindleHub:showPrivateCalendar(which, keep_rotation)
     local calendar = CALENDAR_FILES[which]
     if not calendar then return end
 
-    self.follow_on_air = false
-    self.rotate = false
+    self.calendar_key = which
     self.calendar_file = calendar.file
     self.calendar_title = _(calendar.title)
 
-    self.screens = {
-        { name = "private-calendar", title = self.calendar_title, live = {} },
-    }
+    if not keep_rotation then
+        self.follow_on_air = false
+        self.rotate = false
+        self.screens = {
+            { name = "private-calendar", title = self.calendar_title, live = {} },
+        }
+    end
+
+    local index = keep_rotation
+        and indexOf(self.screens, "private-calendar-" .. which) or 1
+    if not index then return end
 
     local path = self:calendarCachePath(calendar.file)
     local shown = nil
 
     if exists(path) then
-        self:display(1, path)
+        self:display(index, path)
         shown = self.image_widget
     end
 
     NetworkMgr:runWhenConnected(function()
         if shown and self.image_widget ~= shown then return end
-        self:downloadPrivateCalendar(false)
+        self:downloadPrivateCalendar(false, keep_rotation)
     end)
 end
 
 -- Screen `name`, or the one on now when name is nil (or, with fallback, when name is gone).
 local function pickIndex(data, name, fallback)
     if name then
-        local i = indexOf(data, name)
+        local i = indexOf(data.screens, name)
         if i or not fallback then return i end
     end
     return indexOf(data, data.on_air) or 1
@@ -460,15 +494,17 @@ end
 -- Screen `name` (default: the one on now): the saved copy straight away (no waiting on
 -- Wi-Fi), then the fresh one once connected. With fallback, what's on now if `name` is gone.
 function KindleHub:showNow(name, fallback)
+    local rotating = self.rotate
+    self.calendar_key = nil
     self.calendar_file = nil
     self.calendar_title = nil
     self.follow_on_air = (name == nil)    -- keep following what's on now, until a swipe
-    self.rotate = false
+    self.rotate = rotating
     local cached = self:cachedList()
     local shown = nil
     local i = cached and pickIndex(cached, name, fallback)
     if i then
-        self.screens = cached.screens
+        self.screens = rotating and withCalendarScreens(cached.screens) or cached.screens
         if exists(self:imagePath(self.screens[i])) then
             self:display(i, self:imagePath(self.screens[i]))
             shown = self.image_widget
@@ -481,7 +517,7 @@ function KindleHub:showNow(name, fallback)
         if data.offline and shown then return end   -- nothing newer than what's showing
         local j = pickIndex(data, name, fallback)
         if not j then return self:showError(tostring(name) .. _(": not on the site any more")) end
-        self.screens = data.screens
+        self.screens = rotating and withCalendarScreens(data.screens) or data.screens
         self:showScreen(j)              -- offline: the saved image, or a message saying why not
     end)
 end
@@ -563,6 +599,10 @@ function KindleHub:refreshOpenScreen()
     local online = NetworkMgr:isConnected()
 
     if self.calendar_file then
+        if self.rotate then
+            return self:nextTurn(online, self.screens[self.index].name)
+        end
+
         if online then
             self:downloadPrivateCalendar(true)
         else
@@ -597,19 +637,30 @@ end
 function KindleHub:nextTurn(online, current)
     if online then
         local data = self:fetchList()
-        if data and not data.offline then self.screens = data.screens end
-    end
-    local i = nextInTurn(self.screens, current)
-    if i then
-        local s = self.screens[i]
-        if s.name == current and s.image_url == self.shown_url then
-            i = nil
-        elseif online then
-            self:showScreen(i)
-        elseif exists(self:imagePath(s)) then
-            self:display(i, self:imagePath(s))
+        if data and not data.offline then
+            self.screens = withCalendarScreens(data.screens)
         end
     end
+
+    local i = nextInTurn(self.screens, current)
+    if i then
+        local screen = self.screens[i]
+        if screen.calendar then
+            self:showPrivateCalendar(screen.calendar, true)
+        elseif screen.name == current and screen.image_url == self.shown_url then
+            i = nil
+        else
+            self.calendar_key = nil
+            self.calendar_file = nil
+            self.calendar_title = nil
+            if online then
+                self:showScreen(i)
+            elseif exists(self:imagePath(screen)) then
+                self:display(i, self:imagePath(screen))
+            end
+        end
+    end
+
     if self.image_widget then self:scheduleRefresh(ROTATE_EVERY) end
 end
 
@@ -657,6 +708,17 @@ function KindleHub:pick()
 
         local dialog
         local buttons = {}
+        for _, key in ipairs({ "weekly", "daily" }) do
+            local calendar = CALENDAR_FILES[key]
+            table.insert(buttons, {{
+                text = _(calendar.title),
+                align = "left",
+                callback = function()
+                    UIManager:close(dialog)
+                    self:showPrivateCalendar(key)
+                end,
+            }})
+        end
         for i, s in ipairs(self.screens) do
             local label = s.title .. (s.name == data.on_air and "  ·  on now" or "")
             table.insert(buttons, {{ text = label, align = "left", callback = function()
@@ -805,6 +867,7 @@ function KindleHub:wrap(image, w, h)
         UIManager:close(widget)
         if self.image_widget == widget then
             self.image_widget = nil
+            self.calendar_key = nil
             self.calendar_file = nil
             self.calendar_title = nil
             self:stopRefresh()
@@ -925,9 +988,14 @@ function KindleHub:dashboardChoiceItems()
     local items = {
         item(_("What's on now (the site's schedule)"), "on_air"),
         item(_("Take turns: a new screen every 15 minutes"), "rotate", true),
+        item(_("Weekly Calendar"), "calendar-weekly", true),
+        item(_("Daily Calendar"), "calendar-daily"),
+    }
+    local listed = {
+        ["calendar-weekly"] = true,
+        ["calendar-daily"] = true,
     }
     local data = self:cachedList()
-    local listed = {}
     for _i, s in ipairs(data and data.screens or {}) do
         items[#items + 1] = item(s.title or s.name, s.name)
         listed[s.name] = true
