@@ -52,4 +52,4 @@ jobs:
           CALENDAR_TIMEZONE: Asia/Kolkata
           CALENDAR_WIDTH: "1072"
           CALENDAR_HEIGHT: "1448"
-        run: python scripts/calendar.py
+        run: python scripts/render_calendar.py
