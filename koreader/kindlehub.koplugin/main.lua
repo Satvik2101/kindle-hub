@@ -749,6 +749,9 @@ function KindleHub:showScreen(i, only_if_new)
     local n = #self.screens
     i = ((i - 1) % n) + 1   -- swiping past either end wraps around
     local s = self.screens[i]
+    if s.calendar then
+        return self:showPrivateCalendar(s.calendar, true)
+    end
     local path = self:imagePath(s)
     local part = path .. ".part"
 
@@ -879,7 +882,7 @@ function KindleHub:wrap(image, w, h)
     -- Swipes are often a little diagonal ("northwest"), so match on the horizontal part.
     -- Up/down swipes do nothing; only a tap closes.
     widget.onKHSwipe = function(_, _, ges)
-        if self.calendar_file then return true end
+        if self.calendar_file and not self.rotate then return true end
         local dir = ges and ges.direction or ""
         if dir:find("west") then
             self.follow_on_air = false
@@ -891,7 +894,7 @@ function KindleHub:wrap(image, w, h)
         return true
     end
     widget.onKHKey = function(_, _, key)
-        if self.calendar_file and (
+        if self.calendar_file and not self.rotate and (
             key:match({ Input.group.PgFwd }) or key:match({ Input.group.PgBack })
         ) then
             return true
