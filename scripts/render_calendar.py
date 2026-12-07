@@ -142,26 +142,52 @@ def fetch_personal_events(token, start, end):
     ]
 
 
-def fetch_work_busy(token, start, end):
-    # FreeBusy returns only busy intervals, never event metadata.
-    payload = api_json(
-        "POST",
-        f"{GOOGLE_API}/freeBusy",
-        headers=google_headers(token),
-        json_body={
+
+def fetch_work_events(token, start, end):
+    """Fetch work event timings without retrieving titles or descriptions."""
+    calendar = WORK_CALENDAR
+    if not calendar:
+        return []
+
+    calendar_id = quote(calendar, safe="")
+    events = []
+    page_token = None
+
+    while True:
+        params = {
             "timeMin": iso(start),
             "timeMax": iso(end),
-            "timeZone": str(TIMEZONE),
-            "items": [{"id": WORK_CALENDAR}],
-        },
-    )
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "showDeleted": "false",
+            "maxResults": 250,
+            "fields": "nextPageToken,items(start,end,status,transparency)",
+        }
 
-    calendar = payload.get("calendars", {}).get(WORK_CALENDAR, {})
-    if calendar.get("errors"):
-        raise RuntimeError("Google FreeBusy could not access the work calendar")
+        if page_token:
+            params["pageToken"] = page_token
 
-    return calendar.get("busy", [])
+        payload = api_json(
+            "GET",
+            f"{GOOGLE_API}/calendars/{calendar_id}/events",
+            headers=google_headers(token),
+            params=params,
+        )
 
+        events.extend(
+            event
+            for event in payload.get("items", [])
+            if event.get("status") != "cancelled"
+            and event.get("transparency") != "transparent"
+            and event.get("start")
+            and event.get("end")
+        )
+
+        page_token = payload.get("nextPageToken")
+        if not page_token:
+            break
+
+    return events
 
 def parse_datetime(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(TIMEZONE)
@@ -222,7 +248,8 @@ def day_event_label(event, day):
     return "Continues"
 
 
-def build_agenda(personal_events, work_busy, monday):
+
+def build_agenda(personal_events, work_events, monday):
     agenda = {monday + timedelta(days=i): [] for i in range(7)}
 
     for event in personal_events:
@@ -244,36 +271,28 @@ def build_agenda(personal_events, work_busy, monday):
                     "kind": "personal",
                 })
 
-    for interval in work_busy:
-        start = parse_datetime(interval["start"])
-        end = parse_datetime(interval["end"])
+    for event in work_events:
+        start, end, all_day = event_interval(event)
 
         for day in agenda:
-            day_start = datetime.combine(day, time.min, TIMEZONE)
-            day_end = day_start + timedelta(days=1)
-
-            if start >= day_end or end <= day_start:
-                continue
-
-            if start.date() < day:
-                label = "Until " + end.strftime("%H:%M")
-            elif end.date() > day:
-                label = "From " + start.strftime("%H:%M")
-            else:
-                label = start.strftime("%H:%M") + "–" + end.strftime("%H:%M")
-
-            agenda[day].append({
-                "title": "Work · Busy",
-                "time": label,
-                "sort": max(start, day_start),
-                "kind": "work",
-            })
+            label = day_event_label(event, day)
+            if label:
+                sort_time = (
+                    datetime.combine(day, time.min, TIMEZONE)
+                    if all_day else
+                    max(start, datetime.combine(day, time.min, TIMEZONE))
+                )
+                agenda[day].append({
+                    "title": "Work · Busy",
+                    "time": label,
+                    "sort": sort_time,
+                    "kind": "work",
+                })
 
     for events in agenda.values():
         events.sort(key=lambda item: (item["sort"], item["kind"]))
 
     return agenda
-
 
 def load_font(size, bold=False):
     candidates = (
@@ -491,53 +510,68 @@ def publish():
     publish_file(DAY_OUTPUT, "calendar-day.png", headers, repository)
 
 
-def build_day_events(personal_events, work_busy, day):
-    """Build one day's events, preserving actual start/end times."""
+
+def build_day_events(personal_events, work_events, day):
+    """Separate all-day, multi-day timed, and ordinary timed events."""
     day_start = datetime.combine(day, time.min, TIMEZONE)
     day_end = day_start + timedelta(days=1)
 
     all_day = []
+    multi_day = []
     timed = []
 
-    for event in personal_events:
+    def add_event(event, kind, title):
         start, end, is_all_day = event_interval(event)
-        title = event.get("summary") or "(Untitled event)"
 
         if is_all_day:
             if start <= day < end:
-                all_day.append({
-                    "title": title,
-                    "kind": "personal",
-                })
-            continue
+                all_day.append({"title": title, "kind": kind})
+            return
 
         if start >= day_end or end <= day_start:
-            continue
+            return
+
+        last_occupied_date = as_date(end - timedelta(microseconds=1))
+        if as_date(start) < last_occupied_date:
+            multi_day.append({
+                "title": title,
+                "start": start,
+                "end": end,
+                "kind": kind,
+            })
+            return
 
         timed.append({
             "title": title,
             "start": max(start, day_start),
             "end": min(end, day_end),
-            "kind": "personal",
+            "kind": kind,
         })
 
-    for interval in work_busy:
-        start = parse_datetime(interval["start"])
-        end = parse_datetime(interval["end"])
+    for event in personal_events:
+        add_event(event, "personal", event.get("summary") or "(Untitled event)")
 
-        if start >= day_end or end <= day_start:
-            continue
-
-        timed.append({
-            "title": "Work · Busy",
-            "start": max(start, day_start),
-            "end": min(end, day_end),
-            "kind": "work",
-        })
+    for event in work_events:
+        add_event(event, "work", "Work · Busy")
 
     timed.sort(key=lambda event: (event["start"], event["end"]))
-    return all_day, timed
-
+    multi_day.sort(key=lambda event: (event["start"], event["end"]))
+    return (
+        all_day
+        + [
+            {
+                "title": event["title"],
+                "label": (
+                    f'{event["start"].strftime("%a %d %b %H:%M")}–'
+                    f'{event["end"].strftime("%a %d %b %H:%M")}  '
+                    f'{event["title"]}'
+                ),
+                "kind": event["kind"],
+            }
+            for event in multi_day
+        ],
+        timed,
+    )
 
 def assign_event_columns(events):
     """Assign side-by-side columns to events that overlap."""
@@ -585,7 +619,7 @@ def assign_event_columns(events):
 
 
 def render_day(personal_events, work_busy, day):
-    all_day, events = build_day_events(
+    top_events, events = build_day_events(
         personal_events, work_busy, day
     )
     assign_event_columns(events)
@@ -606,13 +640,16 @@ def render_day(personal_events, work_busy, day):
     margin = 52
     left = 135
     right = WIDTH - margin
-    timeline_top = 250 + min(len(all_day), 4) * 34
+
+    timeline_top = 250 + min(len(top_events), 4) * 34
     timeline_bottom = HEIGHT - 100
     timeline_height = timeline_bottom - timeline_top
     pixels_per_hour = timeline_height / 24
 
+    day_start = datetime.combine(day, time.min, TIMEZONE)
+
     def y_for(value):
-        minutes = value.hour * 60 + value.minute
+        minutes = (value - day_start).total_seconds() / 60
         return timeline_top + (minutes / 60) * pixels_per_hour
 
     # Header
@@ -630,14 +667,10 @@ def render_day(personal_events, work_busy, day):
     date_label = day.strftime("%A, %d %B %Y")
     draw.text((margin, 112), date_label, font=subtitle_font, fill=MUTED)
 
-    draw.line(
-        (margin, 165, right, 165),
-        fill=INK,
-        width=3,
-    )
+    draw.line((margin, 165, right, 165), fill=INK, width=3)
 
-    # All-day events
-    if all_day:
+    # All-day and multi-day events share one compact section.
+    if top_events:
         draw.text(
             (margin, 188),
             "ALL DAY",
@@ -645,26 +678,35 @@ def render_day(personal_events, work_busy, day):
             fill=MUTED,
         )
 
-        for index, event in enumerate(all_day[:4]):
+        for index, event in enumerate(top_events[:4]):
             y = 218 + index * 34
             label = truncate(
                 draw,
-                event["title"],
+                event["label"],
                 event_font,
                 right - left - 20,
             )
+            fill = LIGHT if event["kind"] == "work" else PALE
+
             draw.rounded_rectangle(
                 (left, y, right, y + 29),
                 radius=5,
-                fill=PALE,
+                fill=fill,
+                outline=INK if event["kind"] == "work" else None,
+                width=1,
             )
-            draw.text((left + 10, y + 4), label, font=event_font, fill=INK)
+            draw.text(
+                (left + 10, y + 4),
+                label,
+                font=event_font,
+                fill=INK,
+            )
 
-        if len(all_day) > 4:
+        if len(top_events) > 4:
             y = 218 + 4 * 34
             draw.text(
                 (left, y),
-                f"+ {len(all_day) - 4} more all-day events",
+                f"+ {len(top_events) - 4} more events",
                 font=small_font,
                 fill=MUTED,
             )
@@ -674,10 +716,9 @@ def render_day(personal_events, work_busy, day):
         y = timeline_top + hour * pixels_per_hour
 
         if hour < 24:
-            label = f"{hour:02d}:00"
             draw.text(
                 (margin, y - 10),
-                label,
+                f"{hour:02d}:00",
                 font=hour_font,
                 fill=MUTED,
             )
@@ -688,7 +729,7 @@ def render_day(personal_events, work_busy, day):
             width=2 if hour % 6 == 0 else 1,
         )
 
-    # Events, with overlapping events placed side by side
+    # Timed events, with overlapping events placed side by side.
     gap = 5
     total_width = right - left
 
@@ -792,19 +833,18 @@ def render_day(personal_events, work_busy, day):
     DAY_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     image.save(DAY_OUTPUT, format="PNG", optimize=True)
 
-
 def main():
     monday, start, end = week_bounds()
     token = get_access_token()
 
     personal = fetch_personal_events(token, start, end)
-    work = fetch_work_busy(token, start, end) if WORK_CALENDAR else []
+    work_events = fetch_work_events(token, start, end) if WORK_CALENDAR else []
 
-    agenda = build_agenda(personal, work, monday)
+    agenda = build_agenda(personal, work_events, monday)
     render(agenda, monday)
     print(f"Rendered weekly image: {OUTPUT}")
     today = datetime.now(TIMEZONE).date()
-    render_day(personal, work, today)
+    render_day(personal, work_events, today)
     print(f"Rendered daily image: {DAY_OUTPUT}")
 
     if os.getenv("CALENDAR_RENDER_ONLY") == "1":
